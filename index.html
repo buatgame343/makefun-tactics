@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ARSIP LANGIT — Every Tile Fights Back</title>
+<style>
+*{box-sizing:border-box;margin:0}body{background:#0b1026;color:#f4ead2;font-family:Georgia,'Times New Roman',serif;overflow:hidden}
+#wrap{width:1280px;height:720px;margin:0 auto;position:relative;background:radial-gradient(1200px 600px at 40% 0%,#26356e,#0b1026 70%)}
+canvas{position:absolute;left:0;top:0}
+button{font-family:inherit;cursor:pointer}
+.btn{background:linear-gradient(#8a5a1d,#6b4210);color:#ffe9b0;border:2px solid #d9a441;border-radius:8px;padding:7px 10px;font-weight:bold;font-size:14px}
+.btn:hover{filter:brightness(1.2)}.btn:disabled{opacity:.45;cursor:default}
+#hud{position:absolute;right:10px;top:64px;width:252px;display:flex;flex-direction:column;gap:7px}
+#hud .row{display:flex;gap:6px}#hud .row .btn{flex:1}
+#card{background:rgba(20,16,40,.88);border:2px solid #d9a441;border-radius:10px;padding:9px 11px;min-height:118px;font-size:14px;line-height:1.35}
+#card b{color:#ffd76a;font-size:17px}
+#log{background:rgba(10,10,26,.8);border:1px solid #556;border-radius:10px;padding:8px 10px;height:150px;overflow:hidden;font-size:12.5px;line-height:1.45;color:#cfd8ff}
+#overlay{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(5,6,20,.55);z-index:5}
+#panel{background:linear-gradient(#2a2150,#171233);border:3px solid #d9a441;border-radius:16px;padding:26px 34px;max-width:860px;text-align:center;box-shadow:0 20px 60px #000}
+#panel h1{color:#ffd76a;font-size:40px;letter-spacing:1px}#panel h2{color:#ffd76a;font-size:30px}
+#panel p{margin:10px 0;font-size:16px;line-height:1.5}
+.shop{display:flex;gap:12px;justify-content:center;margin:14px 0;flex-wrap:wrap}
+.shop .item{width:180px;background:#221a45;border:2px solid #8a6fd9;border-radius:12px;padding:12px}
+.shop .item b{color:#ffd76a}.chaps{display:flex;gap:10px;justify-content:center;margin:14px 0}
+.chap{width:140px;padding:12px 6px;border-radius:12px;border:2px solid #d9a441;background:#2c4a2e;color:#ffe9b0;font-weight:bold}
+.chap.lock{background:#333;color:#888;border-color:#555}
+label{font-size:15px}
+</style></head><body>
+<div id="wrap">
+<canvas id="cv" width="1280" height="720"></canvas>
+<div id="hud">
+ <div id="card"></div>
+ <div class="row"><button class="btn" id="bSkill">✦ Skill</button><button class="btn" id="bWait">Wait</button><button class="btn" id="bUndo">↩ Undo</button></div>
+ <div class="row"><button class="btn" id="bEnd">▶ END TURN</button><button class="btn" id="bSound">🔊</button></div>
+ <div id="log"></div>
+</div>
+<div id="overlay"><div id="panel"></div></div>
+</div>
+<script>
+'use strict';
+/* ARSIP LANGIT — Every Tile Fights Back.
+   Original turn-based tactics: the Sky Archive's six wardens fight the
+   Shadow that eats written history. Terrain is a weapon: forest hides,
+   hills extend range, lava burns, rivers slow. Every tile fights back. */
+const W=12,H=8,T=76,BX=26,BY=96;               // board geometry
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const $=id=>document.getElementById(id);
+const clamp=(v,a,b)=>v<a?a:v>b?b:v, dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+const key=(x,y)=>x+','+y;
+let seed=987654321; const rnd=()=>{seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff;};
+const ri=(a,b)=>a+Math.floor(rnd()*(b-a+1));
+
+/* ---------- terrain: cost to enter, defence, and its rule ---------- */
+const TER={
+ '.':{name:'Meadow',cost:1,def:0,c1:'#5d9c46',c2:'#54903e'},
+ 'F':{name:'Forest — hide: +2 DEF, ambush +3 ATK',cost:2,def:2,c1:'#2e6b34',c2:'#285e2e'},
+ '^':{name:'Hill — +1 range, +1 DEF',cost:2,def:1,c1:'#a98a4e',c2:'#9c7d44'},
+ '~':{name:'River — costs 3, douses burn',cost:3,def:0,c1:'#2b6cb0',c2:'#2563a3'},
+ 'L':{name:'Lava — 4 burn dmg at turn start',cost:2,def:0,c1:'#c2410c',c2:'#a8380a'},
+ '#':{name:'Archive stone — impassable',cost:99,def:0,c1:'#6b6f8a',c2:'#5d6178'},
+ 'G':{name:'Sky glyph — +2 ATK while standing',cost:1,def:0,c1:'#7c5cd6',c2:'#6f4fc4'},
+};
+
+/* ---------- the six warden classes + shadow host ---------- */
+const CLS={
+ knight:{name:'Knight',icon:'🛡',hp:34,atk:11,def:4,mov:4,rng:1,col:'#e8b23a',skill:'Shield Bash',sk:'Stun an adjacent foe (skips its turn)'},
+ archer:{name:'Archer',icon:'🏹',hp:22,atk:10,def:1,mov:4,rng:3,col:'#57b24a',skill:'Arrow Volley',sk:'AoE: 7 dmg to a 3×3 patch, range 3'},
+ mage:{name:'Mage',icon:'🔮',hp:20,atk:12,def:0,mov:3,rng:2,col:'#9b5de5',skill:'Sky Meteor',sk:'AoE: 10 dmg + burn, 3×3, range 3'},
+ cleric:{name:'Cleric',icon:'✚',hp:24,atk:7,def:2,mov:4,rng:2,col:'#f1fa8c',skill:'Dawn Mend',sk:'Heal an ally 14 HP, range 3'},
+ rider:{name:'Rider',icon:'🐎',hp:28,atk:10,def:2,mov:6,rng:1,col:'#e76f51',skill:'Charge',sk:'+6 dmg if you moved 3+ tiles this turn'},
+ bomber:{name:'Bomber',icon:'💣',hp:22,atk:9,def:1,mov:4,rng:2,col:'#f4841f',skill:'Archive Bomb',sk:'AoE: 9 dmg + stun chance, 3×3, range 2'},
+ shade:{name:'Shade',icon:'👁',hp:20,atk:9,def:1,mov:4,rng:1,col:'#4a3a7a',skill:'—',sk:''},
+ brute:{name:'Brute',icon:'👹',hp:38,atk:12,def:3,mov:3,rng:1,col:'#5b2a6e',skill:'—',sk:''},
+ wraith:{name:'Wraith',icon:'👻',hp:18,atk:11,def:0,mov:5,rng:2,col:'#6d5ba8',skill:'—',sk:''},
+ boss:{name:'NILAI, Eater of Pages',icon:'👑',hp:95,atk:15,def:4,mov:3,rng:2,col:'#2a1450',skill:'Page Devour',sk:'AoE burn around itself'},
+};
+const HEROES=[['knight','Bima'],['archer','Sari'],['mage','Kirana'],['cleric','Dewi'],['rider','Jaka'],['bomber','Rara']];
+
+/* ---------- five chapters: map rows + enemy roster ---------- */
+const CHAPS=[
+ {title:'Ch.1 · The Burned Index',goal:'Rout the shades',gold:60,
+  map:['............','.FF....^^...','.FF..~~..F..','....~~......','..G....FF...','....^^..FF..','.F......~~..','............'],
+  foes:[['shade',9,1],['shade',10,3],['wraith',9,5],['shade',8,6]]},
+ {title:'Ch.2 · River of Ink',goal:'Cross the ink river',gold:80,
+  map:['....~~..FF..','.F..~~......','....~~..^^..','..G.~~......','....~~..FF..','.^^.~~......','....~~...F..','....~~......'],
+  foes:[['shade',8,0],['wraith',10,2],['shade',9,4],['brute',10,6],['wraith',8,7]]},
+ {title:'Ch.3 · The Lava Marginalia',goal:'Survive the margins',gold:100,
+  map:['..FF...LL...','......LL.F..','.^^...L.....','....G....FF.','..FF....L...','.....LLL....','.F...LL..^^.','............'],
+  foes:[['brute',9,1],['wraith',10,3],['shade',8,5],['shade',10,6],['wraith',7,0],['brute',10,7]]},
+ {title:'Ch.4 · Hall of Fallen Shelves',goal:'Break the shelf guard',gold:120,
+  map:['..#....#....','.F#..FF..#..','..#......#..','....G.^^....','..#......#..','.F#..FF..#..','..#....#....','....^^......'],
+  foes:[['brute',8,1],['brute',8,6],['wraith',10,3],['wraith',10,4],['shade',7,0],['shade',7,7],['shade',9,3]]},
+ {title:'Ch.5 · NILAI, Eater of Pages',goal:'Slay NILAI — the boss',gold:200,
+  map:['.FF.~..LL.F.','..F.^^..L...','..G..F...FF.','.F...##.....','..FF.##..L..','.G..^^..F...','.F.~..G...F.','..F.LL......'],
+  foes:[['boss',9,3],['brute',8,1],['brute',8,6],['wraith',10,0],['wraith',10,7],['shade',7,3],['shade',7,4]]},
+];
+const SPAWN=[[0,1],[0,3],[1,2],[0,5],[1,6],[0,6]];
+
+/* ---------- state ---------- */
+let S=null;         // battle state
+let meta={gold:120,unlocked:1,permadeath:false,upg:{hp:0,atk:0},sound:true,done:[]};
+try{const m=JSON.parse(localStorage.getItem('arsip-langit')||'null');if(m)meta=Object.assign(meta,m);}catch(e){}
+const save=()=>{try{localStorage.setItem('arsip-langit',JSON.stringify(meta));}catch(e){}};
+let uid=1;
+function mkUnit(cls,name,x,y,side,bonus){
+ const c=CLS[cls];
+ return{id:uid++,cls,name,x,y,side,maxhp:c.hp+(bonus?bonus.hp:0),hp:c.hp+(bonus?bonus.hp:0),
+  atk:c.atk+(bonus?bonus.atk:0),def:c.def,mov:c.mov,rng:c.rng,ap:2,moved:0,
+  burn:0,stun:0,skillCd:0,dead:false,boss:cls==='boss'};
+}
+function startChapter(i,keep){
+ const ch=CHAPS[i];uid=1;
+ S={chap:i,turn:1,phase:'player',sel:null,mode:'move',reach:new Map(),targets:[],
+    floaters:[],log:[],over:null,undo:null,cursor:{x:0,y:1},anim:0,kills:0,shots:!!keep};
+ S.units=HEROES.map((h,j)=>mkUnit(h[0],h[1],SPAWN[j][0],SPAWN[j][1],'hero',{hp:meta.upg.hp*4,atk:meta.upg.atk}));
+ for(const f of ch.foes)S.units.push(mkUnit(f[0],CLS[f[0]].name.split(',')[0],f[1],f[2],'foe'));
+ log('⚔ '+ch.title+' — '+ch.goal+'. Your move, Warden.');
+ refresh();
+}
+const terAt=(x,y)=>TER[CHAPS[S.chap].map[y][x]];
+const unitAt=(x,y)=>S.units.find(u=>!u.dead&&u.x===x&&u.y===y);
+const alive=side=>S.units.filter(u=>!u.dead&&u.side===side);
+
+/* ---------- movement: Dijkstra over terrain costs ---------- */
+function reachable(u){
+ const seen=new Map([[key(u.x,u.y),0]]),q=[[0,u.x,u.y]];
+ while(q.length){q.sort((a,b)=>a[0]-b[0]);const[c,x,y]=q.shift();
+  if(c>seen.get(key(x,y)))continue;
+  for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){
+   const nx=x+dx,ny=y+dy;if(nx<0||ny<0||nx>=W||ny>=H)continue;
+   const t=terAt(nx,ny);if(t.cost>50)continue;
+   const occ=unitAt(nx,ny);if(occ&&occ.side!==u.side)continue;   // foes block, allies pass
+   const nc=c+t.cost;if(nc>u.mov)continue;
+   if(nc<(seen.get(key(nx,ny))??99)){seen.set(key(nx,ny),nc);q.push([nc,nx,ny]);}}}
+ for(const[k]of seen){const[x,y]=k.split(',').map(Number);
+  const occ=unitAt(x,y);if(occ&&occ!==u)seen.delete(k);}         // cannot stop on anyone
+ return seen;
+}
+const rangeOf=u=>u.rng+(CHAPS[S.chap].map[u.y][u.x]==='^'?1:0);  // hill extends range
+function atkBonus(u){let b=0;const t=CHAPS[S.chap].map[u.y][u.x];
+ if(t==='F')b+=3; if(t==='G')b+=2; return b;}                    // forest ambush, sky glyph
+
+/* ---------- combat ---------- */
+function damage(att,def,base,opts={}){
+ const t=terAt(def.x,def.y);
+ let dmg=Math.max(1,base+atkBonus(att)-def.def-t.def+ri(-1,2));
+ if(opts.flat)dmg=base;
+ def.hp-=dmg;
+ floater(def,'-'+dmg,opts.col||(def.side==='foe'?'#ffd76a':'#ff6b6b'),opts.big);
+ log(att.name+' hits '+def.name+' for '+dmg+(t.def?' (terrain −'+t.def+')':'')+'.');
+ sfx(opts.big?'boom':'hit');
+ if(def.hp<=0){def.hp=0;def.dead=true;floater(def,'💀','#fff',true);
+  log('💀 '+def.name+' falls'+(def.side==='hero'&&meta.permadeath?' — permadeath: gone for good.':'.'));
+  if(def.side==='foe'){S.kills++;meta.gold+=def.boss?100:12;}
+  checkEnd();}
+ return dmg;
+}
+function attack(att,def){
+ if(att.ap<1||dist(att,def)>rangeOf(att))return false;
+ att.ap--;const wasMoved=att.moved;
+ damage(att,def,att.atk+(att.cls==='rider'&&wasMoved>=3?0:0));
+ // counterattack: defender strikes back if it survives and can reach
+ if(!def.dead&&dist(def,att)<=rangeOf(def)&&!S.over){
+  floater(att,'COUNTER','#7dd3fc');damage(def,att,Math.ceil(def.atk*0.7));}
+ afterAction(att);return true;
+}
+function useSkill(u,tx,ty){
+ if(u.ap<1||u.skillCd>0)return false;
+ const prevUndo=S.undo;pushUndo();
+ const d=Math.abs(tx-u.x)+Math.abs(ty-u.y);
+ const aoe=(cx,cy,fn)=>{for(const v of S.units)if(!v.dead&&Math.abs(v.x-cx)<=1&&Math.abs(v.y-cy)<=1)fn(v);};
+ let ok=true;
+ if(u.cls==='knight'){const v=unitAt(tx,ty);if(!v||v.side==='hero'||d>1)ok=false;
+  else{damage(u,v,u.atk);if(!v.dead){v.stun=1;floater(v,'STUN','#facc15');}}}
+ else if(u.cls==='archer'){if(d>3)ok=false;else aoe(tx,ty,v=>{if(v.side==='foe')damage(u,v,7,{flat:true});});}
+ else if(u.cls==='mage'){if(d>3)ok=false;else aoe(tx,ty,v=>{if(v.side==='foe'){damage(u,v,10,{flat:true,col:'#c084fc',big:true});if(!v.dead)v.burn=2;}});}
+ else if(u.cls==='bomber'){if(d>2)ok=false;else aoe(tx,ty,v=>{if(v.side==='foe'){damage(u,v,9,{flat:true,big:true});if(!v.dead&&rnd()<0.5){v.stun=1;floater(v,'STUN','#facc15');}}});}
+ else if(u.cls==='cleric'){const v=unitAt(tx,ty);if(!v||v.side!=='hero'||d>3)ok=false;
+  else{v.hp=Math.min(v.maxhp,v.hp+14);floater(v,'+14','#4ade80',true);log('✚ '+u.name+' mends '+v.name+' (+14).');sfx('heal');}}
+ else if(u.cls==='rider'){const v=unitAt(tx,ty);if(!v||v.side==='hero'||d>1)ok=false;
+  else damage(u,v,u.atk+(u.moved>=3?6:2),{big:u.moved>=3});}
+ else ok=false;
+ if(ok){u.ap--;u.skillCd=3;log('✦ '+u.name+': '+CLS[u.cls].skill+'!');afterAction(u);}
+ else S.undo=prevUndo;
+ return ok;
+}
+function moveUnit(u,x,y){
+ const c=S.reach.get(key(x,y));if(c===undefined||u.ap<1)return false;
+ pushUndo();u.moved+=Math.abs(x-u.x)+Math.abs(y-u.y);u.x=x;u.y=y;u.ap--;sfx('step');
+ log(u.name+' moves to '+terAt(x,y).name.split(' —')[0]+' (AP '+u.ap+'/2).');
+ afterAction(u);return true;
+}
+function afterAction(u){
+ if(S.over)return;
+ if(u.ap<=0){S.sel=null;S.mode='move';}
+ else select(u,true);
+ refresh();
+}
+function pushUndo(){S.undo=JSON.stringify({units:S.units,gold:meta.gold,kills:S.kills,log:S.log.slice(0,6)});}
+function undo(){if(!S.undo||S.phase!=='player')return;
+ const u=JSON.parse(S.undo);S.units=u.units;meta.gold=u.gold;S.kills=u.kills;S.log=u.log;
+ S.undo=null;S.sel=null;S.over=null;log('↩ Undone. The archive rewrites that page.');refresh();}
+
+function checkEnd(){
+ if(S.over)return;
+ const boss=S.units.find(u=>u.boss);
+ if(alive('hero').length===0){S.over='lose';}
+ else if(boss&&boss.dead){S.over='win';}
+ else if(alive('foe').length===0){S.over='win';}
+ if(S.over==='win'){const ch=CHAPS[S.chap];meta.gold+=ch.gold;
+  if(!meta.done.includes(S.chap))meta.done.push(S.chap);
+  meta.unlocked=Math.max(meta.unlocked,Math.min(5,S.chap+2));save();sfx('win');}
+ if(S.over)showEnd();
+}
+
+/* ---------- enemy AI: advance, pick weakest reachable hero, use terrain ---------- */
+function aiTurn(){
+ S.phase='enemy';S.sel=null;refresh();
+ const foes=alive('foe');
+ let i=0;
+ const step=()=>{
+  if(S.over||i>=foes.length){endRound();return;}
+  const u=foes[i++];if(u.dead){step();return;}
+  tickStatus(u);if(u.dead||S.over){refresh();setTimeout(step,S.shots?0:260);return;}
+  if(u.stun>0){u.stun--;floater(u,'STUNNED','#facc15');log(u.name+' is stunned and skips.');refresh();setTimeout(step,S.shots?0:300);return;}
+  u.ap=2;u.moved=0;
+  for(let act=0;act<2&&!S.over;act++){
+   const heroes=alive('hero');if(!heroes.length)break;
+   const inRange=heroes.filter(h=>dist(u,h)<=rangeOf(u)).sort((a,b)=>a.hp-b.hp);
+   if(inRange.length&&u.ap>0){
+    if(u.boss&&heroes.filter(h=>dist(u,h)<=1).length>=2){       // boss AoE
+     u.ap--;log('🔥 NILAI devours the page around it!');
+     for(const h of heroes)if(dist(u,h)<=1){damage(u,h,9,{flat:true,col:'#fb923c',big:true});if(!h.dead)h.burn=2;}
+    }else attack(u,inRange[0]);
+    continue;}
+   if(u.ap<=0)break;
+   const reach=reachable(u);let best=null,bs=1e9;
+   for(const[k,c]of reach){const[x,y]=k.split(',').map(Number);
+    const near=Math.min(...heroes.map(h=>Math.abs(h.x-x)+Math.abs(h.y-y)));
+    const t=CHAPS[S.chap].map[y][x];
+    const score=near*10-(t==='F'?4:t==='^'?3:t==='G'?3:0)+(t==='L'?25:0)+c*0.1;
+    if(score<bs){bs=score;best=[x,y];}}
+   if(best&&(best[0]!==u.x||best[1]!==u.y)){u.moved+=Math.abs(best[0]-u.x)+Math.abs(best[1]-u.y);
+    u.x=best[0];u.y=best[1];u.ap--;}
+   else break;
+  }
+  refresh();setTimeout(step,S.shots?0:340);
+ };
+ setTimeout(step,S.shots?0:450);
+}
+function tickStatus(u){
+ const t=CHAPS[S.chap].map[u.y][u.x];
+ if(t==='L'&&!u.dead){u.hp-=4;floater(u,'-4 🔥','#fb923c');log('🔥 '+u.name+' burns on lava (−4).');
+  if(u.hp<=0){u.hp=0;u.dead=true;checkEnd();}}
+ if(t==='~')u.burn=0;
+ if(u.burn>0&&!u.dead){u.burn--;u.hp-=3;floater(u,'-3 burn','#fb923c');
+  if(u.hp<=0){u.hp=0;u.dead=true;log('🔥 '+u.name+' burns away.');checkEnd();}}
+ if(u.skillCd>0)u.skillCd--;
+}
+function endRound(){
+ if(S.over)return;
+ S.turn++;S.phase='player';
+ for(const u of alive('hero')){tickStatus(u);u.ap=u.stun>0?0:2;if(u.stun>0){u.stun--;floater(u,'STUNNED','#facc15');}u.moved=0;}
+ log('— Turn '+S.turn+': wardens to move. —');sfx('turn');refresh();
+}
+function endTurn(){if(S.phase!=='player'||S.over)return;pushUndo();aiTurn();}
+
+/* ---------- selection / input ---------- */
+function select(u,keep){
+ S.sel=u;S.mode='move';S.reach=u.ap>0?reachable(u):new Map();
+ S.targets=alive('foe').filter(f=>dist(u,f)<=rangeOf(u));
+ S.cursor={x:u.x,y:u.y};refresh();
+}
+function clickTile(x,y){
+ if(!S||S.phase!=='player'||S.over||x<0||y<0||x>=W||y>=H)return;
+ S.cursor={x,y};
+ const u=unitAt(x,y);
+ if(S.sel&&S.mode==='skill'){if(useSkill(S.sel,x,y))return;S.mode='move';refresh();return;}
+ if(u&&u.side==='hero'&&u.ap>0){select(u);sfx('pick');return;}
+ if(S.sel){
+  if(u&&u.side==='foe'&&S.targets.includes(u)){pushUndo();attack(S.sel,u);return;}
+  if(S.reach.has(key(x,y))&&(x!==S.sel.x||y!==S.sel.y)){moveUnit(S.sel,x,y);return;}
+ }
+ refresh();
+}
+cv.addEventListener('click',e=>{const r=cv.getBoundingClientRect();
+ const x=Math.floor(((e.clientX-r.left)*1280/r.width-BX)/T),y=Math.floor(((e.clientY-r.top)*720/r.height-BY)/T);
+ clickTile(x,y);});
+document.addEventListener('keydown',e=>{
+ if(!S)return;const c=S.cursor;
+ if(e.key==='ArrowLeft')c.x=clamp(c.x-1,0,W-1);
+ else if(e.key==='ArrowRight')c.x=clamp(c.x+1,0,W-1);
+ else if(e.key==='ArrowUp')c.y=clamp(c.y-1,0,H-1);
+ else if(e.key==='ArrowDown')c.y=clamp(c.y+1,0,H-1);
+ else if(e.key==='Enter'||e.key===' ')clickTile(c.x,c.y);
+ else if(e.key==='Tab'){e.preventDefault();const hs=alive('hero').filter(h=>h.ap>0);
+  if(hs.length)select(hs[(hs.indexOf(S.sel)+1)%hs.length]);}
+ else if(e.key==='e'||e.key==='E')endTurn();
+ else if(e.key==='u'||e.key==='U')undo();
+ else if(e.key==='Escape'){S.sel=null;S.mode='move';}
+ else return;
+ refresh();
+});
+$('bEnd').onclick=endTurn;$('bUndo').onclick=undo;
+$('bWait').onclick=()=>{if(S.sel){S.sel.ap=0;S.sel=null;refresh();}};
+$('bSkill').onclick=()=>{if(S.sel&&S.sel.skillCd===0){S.mode=S.mode==='skill'?'move':'skill';refresh();}};
+$('bSound').onclick=()=>{meta.sound=!meta.sound;save();refresh();};
+
+/* ---------- sound: tiny WebAudio synth, no assets ---------- */
+let AC=null;
+function sfx(kind){if(!meta.sound)return;try{
+ AC=AC||new(window.AudioContext||window.webkitAudioContext)();
+ const o=AC.createOscillator(),g=AC.createGain();o.connect(g);g.connect(AC.destination);
+ const f={hit:180,boom:70,heal:660,step:300,pick:520,turn:440,win:880}[kind]||330;
+ o.type=kind==='boom'?'sawtooth':'triangle';o.frequency.setValueAtTime(f,AC.currentTime);
+ o.frequency.exponentialRampToValueAtTime(Math.max(40,f*0.5),AC.currentTime+0.18);
+ g.gain.setValueAtTime(0.12,AC.currentTime);g.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+0.2);
+ o.start();o.stop(AC.currentTime+0.22);}catch(e){}}
+
+/* ---------- log / floaters ---------- */
+function log(m){S.log.unshift(m);S.log=S.log.slice(0,9);}
+function floater(u,text,col,big){S.floaters.push({x:u.x,y:u.y,text,col,big:!!big,t:0});}
+
+/* ---------- rendering: painterly canvas board, chunky readable units ---------- */
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function tileXY(x,y){return[BX+x*T,BY+y*T];}
+function drawTerrain(){
+ const map=CHAPS[S.chap].map;
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+  const[px,py]=tileXY(x,y),t=TER[map[y][x]];
+  ctx.fillStyle=(x+y)%2?t.c1:t.c2;ctx.fillRect(px,py,T,T);
+  ctx.strokeStyle='rgba(0,0,0,.18)';ctx.strokeRect(px+.5,py+.5,T-1,T-1);
+  const cx=px+T/2,cy=py+T/2,hsh=((x*7+y*13)%5)/5;
+  if(map[y][x]==='F'){for(const[ox,oy,s]of[[-16,8,1],[14,4,.85],[0,-12,1.1]]){
+    ctx.fillStyle='#5b3a1e';ctx.fillRect(cx+ox-3,cy+oy+8,6,14);
+    ctx.fillStyle='#1d4d24';ctx.beginPath();ctx.moveTo(cx+ox,cy+oy-26*s);
+    ctx.lineTo(cx+ox-17*s,cy+oy+12);ctx.lineTo(cx+ox+17*s,cy+oy+12);ctx.fill();
+    ctx.fillStyle='#2f7a3a';ctx.beginPath();ctx.moveTo(cx+ox,cy+oy-26*s);
+    ctx.lineTo(cx+ox-11*s,cy+oy+2);ctx.lineTo(cx+ox+11*s,cy+oy+2);ctx.fill();}}
+  else if(map[y][x]==='^'){ctx.fillStyle='#8a6f3c';ctx.beginPath();
+    ctx.moveTo(cx-26,cy+22);ctx.lineTo(cx,cy-24);ctx.lineTo(cx+26,cy+22);ctx.fill();
+    ctx.fillStyle='#e8e0c8';ctx.beginPath();ctx.moveTo(cx-8,cy-12);ctx.lineTo(cx,cy-24);
+    ctx.lineTo(cx+8,cy-12);ctx.lineTo(cx,cy-6);ctx.fill();}
+  else if(map[y][x]==='~'){ctx.strokeStyle='rgba(190,230,255,.75)';ctx.lineWidth=3;
+    for(let i=0;i<3;i++){ctx.beginPath();ctx.arc(cx-18+i*18,cy-14+i*14,9,0.2,2.6);ctx.stroke();}ctx.lineWidth=1;}
+  else if(map[y][x]==='L'){ctx.fillStyle='#571f08';ctx.fillRect(px+2,py+2,T-4,T-4);
+    ctx.strokeStyle='#f97316';ctx.lineWidth=3.4;ctx.lineCap='round';
+    ctx.beginPath();ctx.moveTo(px+8,py+20+hsh*14);ctx.lineTo(cx-8,cy-4);
+    ctx.lineTo(cx+10,cy+8);ctx.lineTo(px+T-10,py+T-16);ctx.stroke();
+    ctx.strokeStyle='#fbbf24';ctx.lineWidth=2;
+    ctx.beginPath();ctx.moveTo(px+14,py+T-14);ctx.lineTo(cx-2,cy+12);
+    ctx.lineTo(cx+16,cy-14);ctx.stroke();ctx.lineWidth=1;
+    ctx.fillStyle='#fdba74';for(const[ox,oy]of[[-18,-16],[16,18],[4,-24]]){
+     ctx.beginPath();ctx.arc(cx+ox,cy+oy,2.6,0,7);ctx.fill();}}
+  else if(map[y][x]==='#'){ctx.fillStyle='#4b4f66';ctx.fillRect(px+8,py+6,T-16,T-12);
+    ctx.fillStyle='#787d99';ctx.fillRect(px+8,py+6,T-16,12);
+    ctx.strokeStyle='#33364a';for(let i=1;i<3;i++){ctx.beginPath();
+     ctx.moveTo(px+8,py+6+i*20);ctx.lineTo(px+T-8,py+6+i*20);ctx.stroke();}}
+  else if(map[y][x]==='G'){ctx.strokeStyle='#e9d5ff';ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(cx,cy,22,0,7);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(cx,cy-22);ctx.lineTo(cx+19,cy+14);ctx.lineTo(cx-19,cy+14);
+    ctx.closePath();ctx.stroke();ctx.lineWidth=1;
+    ctx.fillStyle='#fff';ctx.font='bold 17px Georgia';ctx.textAlign='center';ctx.fillText('✦',cx,cy+6);}
+  else{ctx.strokeStyle='rgba(20,60,20,.35)';for(let i=0;i<3;i++){const gx=px+12+hsh*44+i*9;
+    ctx.beginPath();ctx.moveTo(gx,py+T-12);ctx.lineTo(gx+3,py+T-24);ctx.stroke();}
+   if((x*3+y*7)%4===0){ctx.fillStyle=['#fde68a','#f9a8d4','#fff'][(x+y)%3];
+    ctx.beginPath();ctx.arc(px+16+hsh*40,py+16+hsh*30,3,0,7);ctx.fill();}
+   if((x*5+y*11)%6===0){ctx.fillStyle='rgba(120,113,90,.8)';
+    ctx.beginPath();ctx.ellipse(px+52,py+58,9,5,.3,0,7);ctx.fill();}}
+ }
+}
+function drawHighlights(){
+ if(S.phase!=='player'||S.over)return;
+ if(S.sel&&S.mode==='move'){
+  for(const[k]of S.reach){const[x,y]=k.split(',').map(Number);const[px,py]=tileXY(x,y);
+   ctx.fillStyle='rgba(80,200,255,.34)';ctx.fillRect(px+3,py+3,T-6,T-6);
+   ctx.strokeStyle='rgba(160,230,255,.9)';ctx.lineWidth=2;ctx.strokeRect(px+3,py+3,T-6,T-6);ctx.lineWidth=1;}
+  for(const f of S.targets){const[px,py]=tileXY(f.x,f.y);
+   ctx.fillStyle='rgba(255,60,60,.32)';ctx.fillRect(px+3,py+3,T-6,T-6);
+   ctx.strokeStyle='#ff5252';ctx.lineWidth=3;ctx.strokeRect(px+3,py+3,T-6,T-6);ctx.lineWidth=1;
+   ctx.fillStyle='#fff';ctx.font='bold 15px Georgia';ctx.textAlign='center';
+   ctx.fillText('⚔ ~'+Math.max(1,S.sel.atk+atkBonus(S.sel)-f.def-terAt(f.x,f.y).def),px+T/2,py+16);}
+ }
+ if(S.sel&&S.mode==='skill'){
+  const r=S.sel.cls==='archer'||S.sel.cls==='mage'||S.sel.cls==='cleric'?3:
+          S.sel.cls==='bomber'?2:1;
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++)
+   if(Math.abs(x-S.sel.x)+Math.abs(y-S.sel.y)<=r){const[px,py]=tileXY(x,y);
+    ctx.fillStyle='rgba(255,170,0,.30)';ctx.fillRect(px+3,py+3,T-6,T-6);
+    ctx.strokeStyle='#ffb300';ctx.lineWidth=2;ctx.strokeRect(px+3,py+3,T-6,T-6);ctx.lineWidth=1;}
+  const[px,py]=tileXY(S.cursor.x,S.cursor.y);           // AoE 3×3 preview at cursor
+  if(S.sel.cls!=='knight'&&S.sel.cls!=='rider'&&S.sel.cls!=='cleric'){
+   ctx.strokeStyle='#fff';ctx.lineWidth=3;ctx.strokeRect(px-T+3,py-T+3,3*T-6,3*T-6);ctx.lineWidth=1;}
+ }
+ const[px,py]=tileXY(S.cursor.x,S.cursor.y);
+ ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.setLineDash([6,4]);
+ ctx.strokeRect(px+1,py+1,T-2,T-2);ctx.setLineDash([]);ctx.lineWidth=1;
+}
+function drawUnit(u){
+ const[px,py]=tileXY(u.x,u.y),cx=px+T/2,cy=py+T/2+6;
+ const c=CLS[u.cls],big=u.boss?1.85:1;
+ ctx.fillStyle='rgba(0,0,0,.35)';ctx.beginPath();
+ ctx.ellipse(cx,py+T-9,22*big,7*big,0,0,7);ctx.fill();
+ if(S.sel===u){ctx.strokeStyle='#ffd76a';ctx.lineWidth=4;
+  ctx.beginPath();ctx.ellipse(cx,py+T-9,27,10,0,0,7);ctx.stroke();ctx.lineWidth=1;}
+ const dim=u.side==='hero'&&u.ap<=0&&S.phase==='player';
+ ctx.save();ctx.translate(cx,cy);ctx.scale(big,big);if(dim)ctx.globalAlpha=.55;
+ if(u.cls==='rider'){ctx.fillStyle='#7c4a21';                       // horse
+  ctx.beginPath();ctx.ellipse(0,14,24,11,0,0,7);ctx.fill();
+  ctx.beginPath();ctx.ellipse(22,2,9,7,-.6,0,7);ctx.fill();
+  ctx.fillRect(-18,18,6,14);ctx.fillRect(12,18,6,14);
+  ctx.strokeStyle='#3f2712';ctx.lineWidth=4;ctx.beginPath();
+  ctx.moveTo(-24,8);ctx.lineTo(-32,24);ctx.stroke();ctx.lineWidth=1;}
+ // cloak / body
+ ctx.fillStyle=c.col;ctx.beginPath();
+ ctx.moveTo(-15,26);ctx.quadraticCurveTo(-17,-6,0,-12);
+ ctx.quadraticCurveTo(17,-6,15,26);ctx.closePath();ctx.fill();
+ ctx.fillStyle='rgba(0,0,0,.22)';ctx.fillRect(-15,16,30,10);
+ // head
+ ctx.fillStyle=u.side==='foe'?'#241a3d':'#f2c79b';
+ ctx.beginPath();ctx.arc(0,-20,11,0,7);ctx.fill();
+ if(u.side==='foe'){ctx.fillStyle='#c084fc';                          // glowing eyes
+  ctx.beginPath();ctx.arc(-4,-20,2.2,0,7);ctx.arc(4,-20,2.2,0,7);ctx.fill();
+  ctx.strokeStyle='#1a1030';ctx.lineWidth=3;ctx.beginPath();           // horns
+  ctx.moveTo(-9,-27);ctx.quadraticCurveTo(-16,-38,-12,-44);
+  ctx.moveTo(9,-27);ctx.quadraticCurveTo(16,-38,12,-44);ctx.stroke();ctx.lineWidth=1;}
+ else{ctx.fillStyle='#3a2a18';ctx.beginPath();ctx.arc(0,-24,11,Math.PI,0);ctx.fill();
+  ctx.fillStyle='#222';ctx.beginPath();ctx.arc(-4,-19,1.6,0,7);ctx.arc(4,-19,1.6,0,7);ctx.fill();}
+ // class gear
+ ctx.strokeStyle='#e5e7eb';ctx.lineWidth=3.4;ctx.lineCap='round';
+ if(u.cls==='knight'){ctx.beginPath();ctx.moveTo(14,4);ctx.lineTo(26,-20);ctx.stroke();
+  ctx.fillStyle='#b45309';ctx.beginPath();ctx.moveTo(-22,-8);ctx.lineTo(-8,-8);
+  ctx.lineTo(-9,14);ctx.lineTo(-15,22);ctx.lineTo(-21,14);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#ffd76a';ctx.font='bold 13px Georgia';ctx.textAlign='center';ctx.fillText('✦',-15,8);}
+ else if(u.cls==='archer'){ctx.strokeStyle='#8a5a1d';ctx.beginPath();
+  ctx.arc(16,-2,17,-1.2,1.2);ctx.stroke();
+  ctx.strokeStyle='#fff';ctx.lineWidth=1.4;ctx.beginPath();
+  ctx.moveTo(16+17*Math.cos(-1.2),-2+17*Math.sin(-1.2));
+  ctx.lineTo(16+17*Math.cos(1.2),-2+17*Math.sin(1.2));ctx.stroke();}
+ else if(u.cls==='mage'||u.cls==='cleric'){ctx.strokeStyle='#6b4210';
+  ctx.beginPath();ctx.moveTo(15,22);ctx.lineTo(19,-26);ctx.stroke();
+  ctx.fillStyle=u.cls==='mage'?'#e9d5ff':'#fef08a';
+  ctx.beginPath();ctx.arc(19,-30,7,0,7);ctx.fill();
+  ctx.strokeStyle=u.cls==='mage'?'#a855f7':'#facc15';ctx.lineWidth=2;
+  ctx.beginPath();ctx.arc(19,-30,10,0,7);ctx.stroke();}
+ else if(u.cls==='rider'){ctx.beginPath();ctx.moveTo(12,0);ctx.lineTo(30,-24);ctx.stroke();
+  ctx.fillStyle='#dc2626';ctx.beginPath();ctx.moveTo(30,-24);ctx.lineTo(18,-20);ctx.lineTo(27,-13);ctx.fill();}
+ else if(u.cls==='bomber'){ctx.fillStyle='#1f2937';ctx.beginPath();ctx.arc(18,8,11,0,7);ctx.fill();
+  ctx.strokeStyle='#fbbf24';ctx.lineWidth=2.4;ctx.beginPath();
+  ctx.moveTo(22,-2);ctx.quadraticCurveTo(28,-12,24,-16);ctx.stroke();
+  ctx.fillStyle='#fde68a';ctx.font='13px Georgia';ctx.fillText('✦',24,-16);}
+ else if(u.cls==='boss'){ctx.fillStyle='#facc15';ctx.font='bold 20px Georgia';
+  ctx.textAlign='center';ctx.fillText('♛',0,-34);
+  ctx.strokeStyle='#c084fc';ctx.lineWidth=3;ctx.beginPath();
+  ctx.moveTo(-26,10);ctx.quadraticCurveTo(-40,-14,-30,-30);
+  ctx.moveTo(26,10);ctx.quadraticCurveTo(40,-14,30,-30);ctx.stroke();}
+ else if(u.cls==='brute'){ctx.beginPath();ctx.moveTo(14,6);ctx.lineTo(28,-14);ctx.stroke();
+  ctx.fillStyle='#9ca3af';ctx.fillRect(20,-24,16,12);}
+ else{ctx.beginPath();ctx.moveTo(13,2);ctx.lineTo(25,-16);ctx.stroke();}
+ ctx.restore();
+ // name + HP bar + AP pips + status
+ ctx.font='bold 12px Georgia';ctx.textAlign='center';
+ ctx.fillStyle='rgba(0,0,0,.55)';const nw=ctx.measureText(u.name).width+10;
+ rr(cx-nw/2,py+1,nw,15,7);ctx.fill();
+ ctx.fillStyle=u.side==='hero'?'#ffe9b0':'#e9d5ff';ctx.fillText(u.name,cx,py+12);
+ const bw=u.boss?86:56,bx=cx-bw/2,by=py+T-14;
+ ctx.fillStyle='#111';rr(bx-1,by-1,bw+2,9,4);ctx.fill();
+ const frac=clamp(u.hp/u.maxhp,0,1);
+ ctx.fillStyle=frac>.5?'#4ade80':frac>.25?'#facc15':'#ef4444';
+ if(frac>0){rr(bx,by,bw*frac,7,3);ctx.fill();}
+ ctx.fillStyle='#fff';ctx.font='bold 10px Georgia';
+ ctx.fillText(u.hp+'/'+u.maxhp,cx,by+7);
+ if(u.side==='hero')for(let i=0;i<2;i++){ctx.fillStyle=i<u.ap?'#38bdf8':'#334155';
+  ctx.beginPath();ctx.arc(bx+6+i*11,by-7,4,0,7);ctx.fill();}
+ let st='';if(u.burn>0)st+='🔥';if(u.stun>0)st+='💫';if(u.skillCd===0&&u.side==='hero')st+='✦';
+ if(st){ctx.font='13px Georgia';ctx.fillText(st,cx+bw/2-4,by-4);}
+}
+function drawTop(){
+ ctx.fillStyle='rgba(10,10,30,.92)';ctx.fillRect(0,0,1280,86);
+ ctx.strokeStyle='#d9a441';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(0,86);ctx.lineTo(1280,86);ctx.stroke();ctx.lineWidth=1;
+ ctx.textAlign='left';ctx.fillStyle='#ffd76a';ctx.font='bold 30px Georgia';
+ ctx.fillText('ARSIP LANGIT',26,38);
+ ctx.fillStyle='#cfd8ff';ctx.font='italic 15px Georgia';
+ ctx.fillText('Every tile fights back.',26,62);
+ const ch=CHAPS[S.chap];
+ ctx.font='bold 19px Georgia';ctx.fillStyle='#fff';ctx.textAlign='center';
+ ctx.fillText(ch.title,560,36);
+ ctx.font='15px Georgia';ctx.fillStyle='#a5b4fc';
+ ctx.fillText('🎯 '+ch.goal+'    ·    Turn '+S.turn+'    ·    '+
+  (S.phase==='player'?'🟢 YOUR TURN':'🔴 ENEMY TURN'),560,62);
+ ctx.textAlign='right';ctx.fillStyle='#ffd76a';ctx.font='bold 21px Georgia';
+ ctx.fillText('🪙 '+meta.gold,1254,38);
+ ctx.font='14px Georgia';ctx.fillStyle='#cfd8ff';
+ ctx.fillText('Foes left: '+alive('foe').length+'  ·  Wardens: '+alive('hero').length+'/6',1254,62);
+ const boss=S.units.find(u=>u.boss&&!u.dead);
+ if(boss){ctx.fillStyle='#2a1450';rr(330,68,460,14,7);ctx.fill();
+  ctx.fillStyle='#a855f7';rr(332,70,456*clamp(boss.hp/boss.maxhp,0,1),10,5);ctx.fill();
+  ctx.fillStyle='#fff';ctx.font='bold 11px Georgia';ctx.textAlign='center';
+  ctx.fillText('♛ NILAI  '+boss.hp+' / '+boss.maxhp,560,79);}
+ // legend strip under board
+ ctx.textAlign='left';ctx.font='13.5px Georgia';ctx.fillStyle='#e7ddc0';
+ ctx.fillText('🌲 Forest +2 DEF, ambush +3 ATK    ⛰ Hill +1 range    🌊 River slows, douses burn    🌋 Lava −4 HP/turn    ✦ Glyph +2 ATK    ⚔ Defenders counterattack',26,712);
+}
+function drawFloaters(){
+ for(const f of S.floaters){const[px,py]=tileXY(f.x,f.y);
+  ctx.font='bold '+(f.big?34:24)+'px Georgia';ctx.textAlign='center';
+  ctx.lineWidth=5;ctx.strokeStyle='rgba(0,0,0,.8)';
+  const yy=py+22-f.t*26;ctx.strokeText(f.text,px+T/2,yy);
+  ctx.fillStyle=f.col;ctx.fillText(f.text,px+T/2,yy);ctx.lineWidth=1;}
+}
+function refresh(){
+ if(!S)return;
+ ctx.clearRect(0,0,1280,720);
+ const g=ctx.createLinearGradient(0,0,0,720);
+ g.addColorStop(0,'#26356e');g.addColorStop(1,'#0b1026');
+ ctx.fillStyle=g;ctx.fillRect(0,0,1280,720);
+ drawTerrain();drawHighlights();
+ [...S.units].filter(u=>!u.dead).sort((a,b)=>a.y-b.y).forEach(drawUnit);
+ drawFloaters();drawTop();
+ // side card
+ const u=S.sel||unitAt(S.cursor.x,S.cursor.y);
+ $('card').innerHTML=u?
+  '<b>'+CLS[u.cls].icon+' '+u.name+'</b> · '+CLS[u.cls].name+'<br>'+
+  '❤ '+u.hp+'/'+u.maxhp+' &nbsp;⚔ '+u.atk+' &nbsp;🛡 '+u.def+
+  ' &nbsp;👣 '+u.mov+' &nbsp;🎯 rng '+rangeOf(u)+'<br>'+
+  'AP '+'●'.repeat(u.ap)+'○'.repeat(2-u.ap)+
+  (u.burn?' 🔥burn':'')+(u.stun?' 💫stun':'')+'<br>'+
+  '<i>'+terAt(u.x,u.y).name+'</i><br>'+
+  (u.side==='hero'?'✦ <b>'+CLS[u.cls].skill+'</b>'+(u.skillCd?' (cd '+u.skillCd+')':' READY')+
+   '<br>'+CLS[u.cls].sk:'<i>Shadow host — it will counterattack.</i>')
+  :'<b>Wardens of the Sky Archive</b><br>Click a hero (or Tab), blue = move, red = attack.<br>'+
+   '2 AP each: move + strike, or strike twice.<br><i>Arrows+Enter work too. E = end turn, U = undo.</i>';
+ $('bSkill').textContent=S.sel?'✦ '+CLS[S.sel.cls].skill+(S.sel.skillCd?' ('+S.sel.skillCd+')':''):'✦ Skill';
+ $('bSkill').disabled=!S.sel||S.sel.skillCd>0||S.phase!=='player';
+ $('bEnd').disabled=S.phase!=='player'||!!S.over;
+ $('bUndo').disabled=!S.undo||S.phase!=='player';
+ $('bSound').textContent=meta.sound?'🔊':'🔇';
+ $('log').innerHTML=S.log.map(l=>'<div>'+l+'</div>').join('');
+}
+setInterval(()=>{if(!S||S.shots)return;let dirty=false;
+ for(const f of S.floaters){f.t+=0.05;dirty=true;}
+ S.floaters=S.floaters.filter(f=>f.t<1.6);
+ if(dirty)refresh();},60);
+
+/* ---------- overlays: title / chapter map / shop / end ---------- */
+function panel(html){$('panel').innerHTML=html;$('overlay').style.display='flex';}
+function hidePanel(){$('overlay').style.display='none';}
+function showTitle(){
+ panel('<h1>ARSIP LANGIT</h1><p><i>Every tile fights back.</i></p>'+
+ '<p>NILAI, the Eater of Pages, is devouring written history. Lead <b>6 wardens</b> '+
+ '(knight, archer, mage, cleric, rider, bomber) through <b>5 chapters</b> of '+
+ 'turn-based tactics where terrain is a weapon: ambush from forest, snipe from hills, '+
+ 'burn foes on lava — and mind the counterattack.</p>'+
+ '<div class="chaps">'+CHAPS.map((c,i)=>
+  '<button class="chap'+(i<meta.unlocked?'':' lock')+'" '+(i<meta.unlocked?'':'disabled')+
+  ' onclick="begin('+i+')">'+(meta.done.includes(i)?'★ ':'')+c.title.replace(' · ','<br>')+
+  (i<meta.unlocked?'':'<br>🔒')+'</button>').join('')+'</div>'+
+ '<p>🪙 '+meta.gold+' gold · upgrades: +'+(meta.upg.hp*4)+' HP, +'+meta.upg.atk+' ATK</p>'+
+ '<label><input type="checkbox" id="pd" '+(meta.permadeath?'checked':'')+
+ '> Permadeath (fallen wardens stay fallen)</label><br><br>'+
+ '<button class="btn" onclick="showShop()">🛒 War Council — shop &amp; upgrades</button>');
+ $('pd').onchange=e=>{meta.permadeath=e.target.checked;save();};
+}
+window.begin=i=>{hidePanel();startChapter(i);};
+function showShop(){
+ const item=(id,t,d,cost)=>'<div class="item"><b>'+t+'</b><p>'+d+'</p>'+
+  '<button class="btn" '+(meta.gold<cost?'disabled':'')+' onclick="buy(\''+id+'\','+cost+')">🪙 '+cost+'</button></div>';
+ panel('<h2>🛒 War Council</h2><p>Spoils: <b>🪙 '+meta.gold+'</b> — upgrades apply to all 6 wardens, every chapter.</p>'+
+ '<div class="shop">'+
+ item('hp','📜 Reinforced Pages','+4 max HP for every warden (now +'+(meta.upg.hp*4)+')',60)+
+ item('atk','🖋 Sharper Ink','+1 ATK for every warden (now +'+meta.upg.atk+')',80)+
+ item('heal','🍵 Herbal Tea','Morale: +40 gold of stories sold… wait, that is cheating. Just take the tea.',0)+
+ '</div><div class="chaps">'+CHAPS.map((c,i)=>
+  '<button class="chap'+(i<meta.unlocked?'':' lock')+'" '+(i<meta.unlocked?'':'disabled')+
+  ' onclick="begin('+i+')">'+(meta.done.includes(i)?'★ ':'')+c.title.replace(' · ','<br>')+'</button>').join('')+'</div>'+
+ '<button class="btn" onclick="showTitle()">← Back</button>');
+}
+window.showShop=showShop;window.showTitle=showTitle;
+window.buy=(id,cost)=>{if(meta.gold<cost)return;meta.gold-=cost;
+ if(id==='hp')meta.upg.hp++;if(id==='atk')meta.upg.atk++;save();showShop();};
+function showEnd(){
+ if(S.shots)return;
+ const win=S.over==='win',ch=CHAPS[S.chap];
+ panel(win?'<h1>★ CHAPTER CLEARED ★</h1><p>'+ch.title+' — the page is saved.</p>'+
+   '<p>Turns: '+S.turn+' · Foes felled: '+S.kills+' · Reward 🪙 '+ch.gold+
+   ' · Treasury 🪙 '+meta.gold+'</p>'+
+   (S.chap===4?'<p><b>NILAI is unbound. History breathes again.</b> Replay any chapter from the War Council.</p>':'')
+  :'<h1>THE PAGE IS EATEN</h1><p>Your wardens fall on turn '+S.turn+' of '+ch.title+'.</p>'+
+   '<p>Tip: forest ambush (+3 ATK), hills (+1 range), and never end a turn on lava.</p>');
+ $('panel').innerHTML+='<br><button class="btn" onclick="showShop()">🛒 War Council / next chapter</button> '+
+  '<button class="btn" onclick="begin('+S.chap+')">↻ Replay chapter</button>';
+}
+
+/* ---------- staged screenshot states: ONE journey, Ch.5 boss fight ---------- */
+function stage(n){
+ meta.gold=340;meta.unlocked=5;meta.done=[0,1,2,3];meta.upg={hp:1,atk:1};
+ startChapter(4,true);S.shots=true;hidePanel();
+ const by=n2=>S.units.find(u=>u.name===n2);
+ // mid-battle positions, turn 6, consistent HP across shots
+ const pos={Bima:[5,3],Sari:[3,1],Kirana:[4,4],Dewi:[3,5],Jaka:[5,6],Rara:[4,2]};
+ for(const k in pos){const u=by(k);u.x=pos[k][0];u.y=pos[k][1];u.hp=u.maxhp;}
+ by('Bima').hp=26;by('Kirana').hp=15;by('Jaka').hp=21;by('Rara').hp=18;
+ const foes=S.units.filter(u=>u.side==='foe');
+ foes[0].hp=58;                       // NILAI boss
+ foes[1].hp=24;foes[2].hp=31;foes[3].hp=12;foes[4].hp=18;
+ foes[5].x=6;foes[5].y=3;foes[5].hp=9;foes[5].burn=1;
+ foes[6].x=6;foes[6].y=4;foes[6].hp=14;
+ S.turn=6;S.kills=2;
+ if(n===1){                            // poster: mage selected, highlights, damage up
+  select(by('Kirana'));
+  floater(foes[5],'-13','#ffd76a',true);floater(by('Bima'),'COUNTER -6','#ff6b6b');
+  floater(foes[0],'-9','#c084fc',true);
+  S.floaters[0].t=0.05;S.floaters[1].t=1.3;S.floaters[2].t=0.9;
+  S.log=['✦ Kirana: Sky Meteor burns the shade!','⚔ Bima counters for 6.','🔥 Shade burns (−3).',
+         '— Turn 6: wardens to move. —','🪙 +12 gold — wraith felled.'];
+ }else if(n===2){                      // same turn: archer volley AoE preview on boss pack
+  const sari=by('Sari');sari.x=5;sari.y=1;sari.ap=1;sari.moved=2;
+  select(sari);S.mode='skill';S.cursor={x:7,y:2};
+  floater(foes[5],'-13','#ffd76a',true);
+  S.log=['🏹 Sari advances, aims Arrow Volley (3×3).','✦ Kirana: Sky Meteor burns the shade!',
+         '⚔ Bima counters for 6.','— Turn 6: wardens to move. —'];
+ }else if(n===3){                      // enemy phase, same battle: boss AoE + stun/burn
+  S.phase='enemy';foes[0].x=8;foes[0].y=3;
+  by('Bima').x=7;by('Bima').y=3;by('Bima').hp=17;by('Bima').burn=2;
+  by('Jaka').x=8;by('Jaka').y=5;by('Jaka').stun=1;
+  floater(by('Bima'),'-9 🔥','#fb923c',true);floater(by('Jaka'),'STUNNED','#facc15',true);
+  floater(foes[0],'PAGE DEVOUR','#c084fc',true);
+  S.log=['🔥 NILAI devours the page around it!','💫 Jaka is stunned and skips.',
+         '🔥 Bima burns (−3).','🔴 Enemy turn — hold the line!'];
+ }else{                                // victory + war council shop, spoils consistent
+  S.over='win';meta.gold=340+200+100;meta.done=[0,1,2,3,4];
+  for(const f of foes)f.dead=true;
+  refresh();
+  panel('<h1>★ NILAI IS UNBOUND ★</h1><p>Ch.5 cleared in 9 turns · Foes felled: 7 · '+
+   'Reward 🪙 200 + boss bounty 🪙 100 · Treasury 🪙 '+meta.gold+'</p>'+
+   '<div class="shop">'+
+   '<div class="item"><b>📜 Reinforced Pages</b><p>+4 max HP, all 6 wardens (now +4)</p><button class="btn">🪙 60</button></div>'+
+   '<div class="item"><b>🖋 Sharper Ink</b><p>+1 ATK, all 6 wardens (now +1)</p><button class="btn">🪙 80</button></div>'+
+   '<div class="item"><b>🍵 Herbal Tea</b><p>Morale for the next campaign.</p><button class="btn">🪙 0</button></div></div>'+
+   '<div class="chaps">'+CHAPS.map(c=>'<button class="chap">★ '+c.title.replace(' · ','<br>')+'</button>').join('')+'</div>'+
+   '<p><i>All 5 chapters unlocked — replay any of them, permadeath optional.</i></p>');
+  return;
+ }
+ refresh();
+}
+
+/* ---------- headless self-test (?test=1 writes verdict into the DOM) ---------- */
+function selfTest(){
+ const out=[];const ok=(n,c)=>out.push((c?'PASS':'FAIL')+' '+n);
+ meta.gold=0;meta.upg={hp:0,atk:0};
+ startChapter(0,true);S.shots=true;
+ let bima=S.units[0],sari=S.units[1];
+ ok('6 heroes + 4 foes',alive('hero').length===6&&alive('foe').length===4);
+ select(bima);ok('move highlights non-empty',S.reach.size>5);
+ const before={x:bima.x,y:bima.y};
+ ok('move spends AP',moveUnit(bima,2,1)&&bima.ap===1&&(bima.x!==before.x||bima.y!==before.y));
+ undo();bima=S.units[0];sari=S.units[1];
+ ok('undo restores position+AP',bima.x===before.x&&bima.ap===2);
+ // teleport next to a foe and attack -> counterattack fires
+ const foe=alive('foe')[0];bima.x=foe.x-1;bima.y=foe.y;bima.ap=2;select(bima);
+ const hpB=bima.hp,hpF=foe.hp;attack(bima,foe);
+ ok('attack damages foe',foe.hp<hpF||foe.dead);
+ ok('counterattack damages attacker',foe.dead||bima.hp<hpB);
+ // archer volley AoE + mage burn + cleric heal + knight stun
+ const kir=S.units[2],dew=S.units[3];
+ sari.x=foe.x-2;sari.y=foe.y;sari.ap=2;sari.skillCd=0;
+ ok('volley skill fires',useSkill(sari,foe.x,foe.y)&&sari.skillCd===3);
+ kir.x=foe.x-2;kir.y=foe.y;kir.ap=2;kir.skillCd=0;foe.hp=foe.maxhp;foe.dead=false;
+ useSkill(kir,foe.x,foe.y);ok('meteor applies burn',foe.burn===2||foe.dead);
+ bima.hp=5;dew.x=bima.x;dew.y=bima.y+1;dew.ap=2;dew.skillCd=0;
+ ok('cleric heals',useSkill(dew,bima.x,bima.y)&&bima.hp===19);
+ foe.dead=false;foe.hp=30;bima.x=foe.x-1;bima.y=foe.y;bima.ap=2;bima.skillCd=0;
+ ok('shield bash stuns',useSkill(bima,foe.x,foe.y)&&foe.stun===1);
+ // terrain rules
+ ok('forest def+ambush',TER.F.def===2);
+ const hillU=S.units[4];hillU.x=8;hillU.y=1;   // ch1 map row1 col8 = '^'
+ ok('hill extends range',rangeOf(hillU)===hillU.rng+1);
+ // AI turn runs to completion (synchronous in shot mode timers=0 -> poll)
+ S.phase='player';for(const u of alive('hero'))u.ap=0;
+ endTurn();
+ setTimeout(()=>{
+  ok('AI turn returns to player, turn+1',S.phase==='player'&&S.turn===2);
+  // boss chapter + win/lose
+  startChapter(4,true);S.shots=true;
+  const boss=S.units.find(u=>u.boss);ok('boss present hp95',!!boss&&boss.maxhp===95);
+  boss.hp=1;const k2=S.units[0];k2.x=boss.x-1;k2.y=boss.y;k2.ap=2;select(k2);
+  attack(k2,boss);ok('killing boss wins',S.over==='win');
+  startChapter(0,true);S.shots=true;
+  for(const h of alive('hero')){h.hp=1;}
+  for(const h of alive('hero'))damage(alive('foe')[0],h,99,{flat:true});
+  ok('all heroes down loses',S.over==='lose');
+  document.title='TEST '+(out.some(l=>l.startsWith('FAIL'))?'FAIL':'ALLPASS');
+  document.body.innerHTML='<pre id="testout">'+out.join('\n')+'</pre>';
+ },600);
+}
+
+const q=new URLSearchParams(location.search);
+if(q.get('test'))selfTest();
+else if(q.get('shot'))stage(+q.get('shot'));
+else{startChapter(Math.min(meta.unlocked,5)-1);showTitle();}
+</script>
+</body></html>
